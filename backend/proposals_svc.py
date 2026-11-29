@@ -8,6 +8,7 @@ from pydantic import BaseModel, Field
 
 from auth import current_user, require_roles
 from db import audit, connect, row_to_dict, rows_to_list
+from locks import release, try_acquire
 from policies import assert_council_active, assert_proposal_status, assert_snapshot_status, quorum_ok
 
 router = APIRouter(prefix="/api/proposals", tags=["proposals"])
@@ -30,13 +31,21 @@ class PublishIn(BaseModel):
 @router.get("")
 def list_proposals(user=Depends(current_user)):
     with connect() as conn:
-        return rows_to_list(conn.execute("SELECT * FROM proposals ORDER BY id DESC").fetchall())
+        rows = conn.execute(
+            "SELECT p.*, c.status AS council_status, c.code AS council_code "
+            "FROM proposals p JOIN councils c ON c.id = p.council_id ORDER BY p.id DESC"
+        ).fetchall()
+        return rows_to_list(rows)
 
 
 @router.get("/{proposal_id}")
 def get_proposal(proposal_id: int, user=Depends(current_user)):
     with connect() as conn:
-        row = conn.execute("SELECT * FROM proposals WHERE id=?", (proposal_id,)).fetchone()
+        row = conn.execute(
+            "SELECT p.*, c.status AS council_status, c.code AS council_code "
+            "FROM proposals p JOIN councils c ON c.id = p.council_id WHERE p.id=?",
+            (proposal_id,),
+        ).fetchone()
         if not row:
             raise HTTPException(404, "提案不存在")
         data = row_to_dict(row)
@@ -81,20 +90,38 @@ def publish_proposal(proposal_id: int, body: PublishIn, user=Depends(require_rol
     with connect() as conn:
         prop = conn.execute("SELECT * FROM proposals WHERE id=?", (proposal_id,)).fetchone()
         assert_proposal_status(prop, "draft")
-        council = conn.execute("SELECT * FROM councils WHERE id=?", (prop["council_id"],)).fetchone()
-        # BUGFIX-08 埋雷：publish 未联检议事会 active
-        # assert_council_active(council)
-        snap = conn.execute("SELECT * FROM power_snapshots WHERE id=?", (body.snapshot_id,)).fetchone()
-        assert_snapshot_status(snap, "frozen")
-        if snap["council_id"] != prop["council_id"]:
-            raise HTTPException(409, "快照与议事会不匹配")
-        now = time.time()
-        conn.execute(
-            "UPDATE proposals SET status='voting', snapshot_id=?, published_at=?, voting_ends_at=? WHERE id=?",
-            (body.snapshot_id, now, now + body.voting_secs, proposal_id),
-        )
-        audit(conn, user["username"], "proposal.publish", prop["code"], f"snap={body.snapshot_id}")
-        conn.commit()
+        # BUGFIX-08 修复：公示与冻结互斥，先抢同议事会 gate 锁（争用段物理分开）
+        gate = f"council-gate:{prop['council_id']}"
+        if not try_acquire(conn, gate, user["username"], "publish-proposal"):
+            audit(conn, user["username"], "proposal.publish.denied", prop["code"], "议事会状态争用中")
+            conn.commit()
+            raise HTTPException(409, "议事会状态争用中")
+        try:
+            # 状态门禁联查：锁内重读议事会态，冻结会整笔拒写（甲路径，正式提案零改）
+            council = conn.execute(
+                "SELECT * FROM councils WHERE id=?", (prop["council_id"],)
+            ).fetchone()
+            if council is None or council["status"] != "active":
+                audit(
+                    conn, user["username"], "proposal.publish.denied",
+                    prop["code"], "议事会未激活，公示拒写",
+                )
+                conn.commit()
+                raise HTTPException(409, "议事会未激活")
+            snap = conn.execute("SELECT * FROM power_snapshots WHERE id=?", (body.snapshot_id,)).fetchone()
+            assert_snapshot_status(snap, "frozen")
+            if snap["council_id"] != prop["council_id"]:
+                raise HTTPException(409, "快照与议事会不匹配")
+            now = time.time()
+            conn.execute(
+                "UPDATE proposals SET status='voting', snapshot_id=?, published_at=?, voting_ends_at=? WHERE id=?",
+                (body.snapshot_id, now, now + body.voting_secs, proposal_id),
+            )
+            audit(conn, user["username"], "proposal.publish", prop["code"], f"snap={body.snapshot_id}")
+            conn.commit()
+        finally:
+            release(conn, gate, user["username"])
+            conn.commit()
         return get_proposal(proposal_id, user)
 
 

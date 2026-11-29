@@ -24,13 +24,23 @@ class SnapshotIn(BaseModel):
 @router.get("")
 def list_snapshots(user=Depends(current_user)):
     with connect() as conn:
-        return rows_to_list(conn.execute("SELECT * FROM power_snapshots ORDER BY id DESC").fetchall())
+        # BUGFIX-08：联表议事会态，冻会快照读侧可识别，禁止假绿
+        return rows_to_list(
+            conn.execute(
+                "SELECT s.*, c.status AS council_status, c.code AS council_code "
+                "FROM power_snapshots s JOIN councils c ON c.id = s.council_id ORDER BY s.id DESC"
+            ).fetchall()
+        )
 
 
 @router.get("/{snapshot_id}")
 def get_snapshot(snapshot_id: int, user=Depends(current_user)):
     with connect() as conn:
-        snap = conn.execute("SELECT * FROM power_snapshots WHERE id=?", (snapshot_id,)).fetchone()
+        snap = conn.execute(
+            "SELECT s.*, c.status AS council_status, c.code AS council_code "
+            "FROM power_snapshots s JOIN councils c ON c.id = s.council_id WHERE s.id=?",
+            (snapshot_id,),
+        ).fetchone()
         if not snap:
             raise HTTPException(404, "快照不存在")
         rows = rows_to_list(

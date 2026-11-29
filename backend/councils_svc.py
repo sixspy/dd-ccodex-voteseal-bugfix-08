@@ -6,6 +6,7 @@ from pydantic import BaseModel, Field
 
 from auth import current_user, require_roles
 from db import audit, connect, row_to_dict, rows_to_list
+from locks import release, try_acquire
 from policies import assert_council_active
 
 router = APIRouter(prefix="/api/councils", tags=["councils"])
@@ -61,14 +62,28 @@ def create_council(body: CouncilIn, user=Depends(require_roles("admin"))):
 
 
 @router.post("/{council_id}/freeze")
-# BUGFIX-08 埋雷：冻结会仍可公示假绿注释位
+# BUGFIX-08 修复：冻结与公示互斥，freeze 入 council-gate 锁并在锁内复查状态
 def freeze_council(council_id: int, user=Depends(require_roles("admin", "guardian"))):
+    key = f"council-gate:{council_id}"
     with connect() as conn:
-        row = conn.execute("SELECT * FROM councils WHERE id=?", (council_id,)).fetchone()
-        assert_council_active(row)
-        conn.execute("UPDATE councils SET status='frozen' WHERE id=?", (council_id,))
-        audit(conn, user["username"], "council.freeze", row["code"], "冻结议事会")
-        conn.commit()
+        if not try_acquire(conn, key, user["username"], "freeze-council"):
+            row = conn.execute(
+                "SELECT code FROM councils WHERE id=?", (council_id,)
+            ).fetchone()
+            target = row["code"] if row else str(council_id)
+            audit(conn, user["username"], "council.freeze.denied", target, "议事会状态争用中")
+            conn.commit()
+            raise HTTPException(409, "议事会状态争用中")
+        try:
+            row = conn.execute("SELECT * FROM councils WHERE id=?", (council_id,)).fetchone()
+            assert_council_active(row)
+            conn.execute("UPDATE councils SET status='frozen' WHERE id=?", (council_id,))
+            audit(conn, user["username"], "council.freeze", row["code"], "冻结议事会")
+            conn.commit()
+        finally:
+            # 争用段物理分开：终态必释放本线程持有的 gate，禁止僵锁
+            release(conn, key, user["username"])
+            conn.commit()
         return row_to_dict(conn.execute("SELECT * FROM councils WHERE id=?", (council_id,)).fetchone())
 
 

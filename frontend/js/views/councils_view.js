@@ -37,7 +37,10 @@ window.VSCouncils = {
             <tr v-for="r in rows" :key="r.id">
               <td>{{ r.code }}</td><td>{{ r.title }}</td><td>{{ r.chain_id }}</td>
               <td>{{ r.quorum_bps }}/{{ r.pass_bps }}</td><td>{{ r.timelock_secs }}s</td>
-              <td><span class="tag" :class="r.status==='active'?'ok':(r.status==='frozen'?'warn':'')">{{ r.status }}</span></td>
+              <td>
+                <span class="tag" :class="r.status==='active'?'ok':(r.status==='frozen'?'warn':'')">{{ r.status }}</span>
+                <span class="tag warn" v-if="r.status==='frozen'">冻结·禁公示</span>
+              </td>
               <td>
                 <button class="btn ghost" v-if="r.status==='active'" @click="freeze(r.id)">冻结</button>
                 <button class="btn ghost" v-else @click="activate(r.id)">激活</button>

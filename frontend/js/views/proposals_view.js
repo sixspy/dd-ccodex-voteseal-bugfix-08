@@ -37,11 +37,15 @@ window.VSProposals = {
           <tbody>
             <tr v-for="r in rows" :key="r.id">
               <td>{{ r.code }}</td><td>{{ r.title }}</td>
-              <td><span class="tag">{{ r.status }}</span></td>
+              <td>
+                <span class="tag">{{ r.status }}</span>
+                <span class="tag warn" v-if="r.council_status==='frozen'">冻结·禁公示</span>
+                <span class="tag ok" v-else-if="r.council_status==='active'">{{ r.council_code || 'active' }}</span>
+              </td>
               <td>{{ r.yes_power }} / {{ r.no_power }} / {{ r.abstain_power }}</td>
               <td>
                 <button class="btn ghost" @click="open(r.id)">打开</button>
-                <button class="btn ghost" v-if="r.status==='draft'" @click="publish(r.id)">公示投票</button>
+                <button class="btn ghost" v-if="r.status==='draft' && r.council_status==='active'" @click="publish(r.id)">公示投票</button>
                 <button class="btn ghost" v-if="r.status==='voting'" @click="tally(r.id)">计票</button>
                 <button class="btn ghost" v-if="['draft','voting'].includes(r.status)" @click="cancel(r.id)">取消</button>
               </td>
@@ -58,6 +62,11 @@ window.VSProposals = {
       <h2>提案详情 {{ detail.code }}</h2>
       <p>{{ detail.body }}</p>
       <p>调用摘要：{{ detail.calldata_digest }} · 快照 {{ detail.snapshot_id }}</p>
+      <p>
+        议事会：{{ detail.council_code || detail.council_id }}
+        <span class="tag warn" v-if="detail.council_status==='frozen'">冻结·禁公示</span>
+        <span class="tag ok" v-else-if="detail.council_status==='active'">active</span>
+      </p>
     </div>
   </div>`
 };
